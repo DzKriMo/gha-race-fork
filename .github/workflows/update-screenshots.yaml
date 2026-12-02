@@ -1,0 +1,90 @@
+name: Update All Screenshots
+# Research replica of a manually-dispatched "update screenshots" workflow, used to measure a
+# TOCTOU between workflow_dispatch and PR-head SHA resolution. Toy repo; no real secrets.
+# The token job uses this repo's own GITHUB_TOKEN as a stand-in for a bot PAT.
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "A PR number"
+        required: false
+
+jobs:
+  compute-sha:
+    name: Compute SHA
+    runs-on: ubuntu-latest
+    outputs:
+      SHA: ${{ steps.compute.outputs.SHA }}
+    steps:
+      - name: Compute SHA
+        id: compute
+        env:
+          REF: ${{ inputs.pr && format('refs/pull/{0}/head', inputs.pr) || 'refs/heads/main' }}
+        run: |
+          echo "COMPUTE_SHA_START $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+          SHA=$(git ls-remote --exit-code "https://github.com/${{ github.repository }}" "$REF" | cut -f 1)
+          echo "COMPUTE_SHA_DONE $(date -u +%Y-%m-%dT%H:%M:%S.%3NZ) SHA=$SHA"
+          echo "SHA=$SHA" >> $GITHUB_OUTPUT
+
+  run-lab-tests:
+    name: Lab tests (stand-in)
+    needs: compute-sha
+    runs-on: ubuntu-latest
+    steps:
+      - run: sleep 5
+
+  commit-new-screenshots:
+    name: Commit New Screenshots
+    runs-on: ubuntu-latest
+    needs: [compute-sha, run-lab-tests]
+    # NOTE: no explicit permissions on this job; it runs PR-author-controlled code.
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.compute-sha.outputs.SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Update screenshots
+        run: |
+          ./build/updateScreenshots.sh
+          git config user.name "screenshot-bot"
+          git config user.email "screenshot-bot@users.noreply.github.com"
+          date > screenshot.txt
+          git add screenshot.txt || true
+          git commit -m ':robot: Update all screenshots' || true
+      - name: Cache Commits
+        uses: actions/cache/save@v4
+        with:
+          path: .git/
+          key: screenshot-commits-${{ needs.compute-sha.outputs.SHA }}
+
+  manage-pr:
+    name: Manage PR
+    runs-on: ubuntu-latest
+    needs: [compute-sha, commit-new-screenshots]
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.compute-sha.outputs.SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore Commits
+        uses: actions/cache/restore@v4
+        with:
+          path: .git/
+          key: screenshot-commits-${{ needs.compute-sha.outputs.SHA }}
+      - name: Update PR
+        if: ${{ inputs.pr != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PR_API_URL="/repos/${{ github.repository }}/pulls/${{ inputs.pr }}"
+          REMOTE=$(gh api $PR_API_URL | jq -r .head.repo.html_url)
+          BRANCH=$(gh api $PR_API_URL | jq -r .head.ref)
+          echo "Updating PR #${{ inputs.pr }} at remote $REMOTE, branch $BRANCH"
+          gh auth setup-git
+          git push "$REMOTE" HEAD:"$BRANCH"
